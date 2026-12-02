@@ -160,9 +160,11 @@ class Rain:
             await socket.send(json.dumps(dict(op="hello", role="student", lessonid=lesson,
                                               userid=session["userid"], auth=session["auth"])))
             first = json.loads(await asyncio.wait_for(socket.recv(), 18))
-            if first.get("op") != "hello":
+            if first.get("op") not in {"hello", "lessonfinished"}:
                 raise Failure("课堂 WebSocket 握手未获确认，请检查课堂授权")
             yield first
+            if first.get("op") == "lessonfinished":
+                return
             async for frame in socket:
                 yield json.loads(frame)
 

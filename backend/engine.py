@@ -9,6 +9,12 @@ from rain import Rain, Expired, Failure, deadline, describe, find_slide, questio
 from store import pack
 
 DEFAULT_REMINDERS = {"classroom":True, "question":True, "result":True, "problem":True}
+ROOM_IDLE_SECONDS = 60 * 60
+CLASSROOM_ACTIVITY = {
+    "showpresentation", "presentationupdated", "presentationcreated", "showfinished", "slidenav",
+    "unlockproblem", "extendtime", "lockproblem", "closeproblem", "finishproblem", "stopproblem",
+    "locationcheckin", "locationcheckinext", "startcheckin", "checkin", "locationcheckinstarted",
+}
 
 
 async def cancel(tasks):
@@ -30,9 +36,11 @@ class Engine:
         self.s = store
         self.started = time.time()
         self.rooms = {}
+        self.activity = {}
         self.classrooms = {}
         self.catalog = {}
         self.join_tasks = {}
+        self.join_after = {}
         self.join_errors = {}
         self.join_retry = {}
         self.lookup_after = {}
@@ -71,11 +79,13 @@ class Engine:
         if self.rain:
             await self.rain.http.aclose()
         self.rooms.clear()
+        self.activity.clear()
         self.classrooms.clear()
         self.catalog.clear()
         self.join_errors.clear()
         self.join_retry.clear()
         self.join_tasks.clear()
+        self.join_after.clear()
         self.lookup_after.clear()
         self.open.clear()
         self.connected.clear()
@@ -120,6 +130,9 @@ class Engine:
 
     def checkin_mode(self):
         return self.s.get(self.scoped("checkin-mode"), "authorized")
+
+    def checkin_delay(self):
+        return self.s.get(self.scoped("checkin-delay"), 0)
 
     def submit_delay(self):
         return self.s.get(self.scoped("submit-delay"), 0)
@@ -176,20 +189,55 @@ class Engine:
         return mode=="all" or (mode=="authorized" and self.classrooms.get(lid) in self.grants())
 
     def schedule_join(self,lid):
-        if (not self.auto_join(lid) or self.session(lid) or lid in self.checking or lid in self.join_tasks
+        if lid not in self.rooms:
+            return
+        if not self.auto_join(lid) or self.session(lid):
+            self.cancel_scheduled_join(lid)
+            return
+        if (lid in self.checking or lid in self.join_tasks
                 or lid in self.join_errors or time.monotonic() < self.join_retry.get(lid,0)):
             return
-        self.join_tasks[lid] = asyncio.create_task(self.automatic_checkin(lid))
+        due = self.s.get(self.scoped(lid+"/join-after"))
+        if due is None:
+            due = time.time() + self.checkin_delay()
+            self.s.put(self.scoped(lid+"/join-after"),due)
+        self.join_after[lid] = due
+        task = asyncio.create_task(self.automatic_checkin(lid))
+        self.join_tasks[lid] = task
+        task.add_done_callback(lambda finished:self.finish_join(lid,finished))
+
+    def finish_join(self,lid,task):
+        # An older cancelled wait must not remove a newly scheduled task.
+        if self.join_tasks.get(lid) is task:
+            self.join_tasks.pop(lid,None)
+            self.join_after.pop(lid,None)
+
+    def cancel_scheduled_join(self,lid):
+        self.join_after.pop(lid,None)
+        self.s.put(self.scoped(lid+"/join-after"),None)
+        task = self.join_tasks.get(lid)
+        if task and task is not asyncio.current_task() and lid not in self.checking:
+            self.join_tasks.pop(lid,None)
+            task.cancel()
 
     async def automatic_checkin(self,lid):
+        owner = self.owner
+        due = self.join_after[lid]
         try:
-            if not self.auto_join(lid) or self.session(lid):
-                return
-            await self.checkin(lid)
+            while (self.owner == owner and lid in self.rooms and self.auto_join(lid)
+                   and not self.session(lid) and lid not in self.checking and lid not in self.join_errors):
+                remaining = due - time.time()
+                if remaining <= 0:
+                    await self.checkin(lid)
+                    return
+                await asyncio.sleep(min(1,remaining))
+            self.cancel_scheduled_join(lid)
         except Exception as exc:
             if lid in self.rooms:
                 if isinstance(exc,(httpx.ConnectError,httpx.ConnectTimeout,httpx.PoolTimeout)):
+                    self.join_errors.pop(lid,None)
                     self.s.put(self.scoped(lid+"/join-error"),None)
+                    self.s.put(self.scoped(lid+"/join-after"),due)
                     self.join_retry[lid] = time.monotonic()+30
                     self.remind("problem",self.rooms[lid]+" 签到前连接失败，后台将重试","warning",f"{lid}/join-network")
                     return
@@ -197,12 +245,11 @@ class Engine:
                 self.join_errors[lid] = describe(exc)
                 self.s.put(self.scoped(lid+"/join-error"),self.join_errors[lid])
                 self.remind("problem",self.rooms[lid]+" 自动签到未获确认，请检查后重试："+describe(exc),"attention")
-        finally:
-            self.join_tasks.pop(lid,None)
 
     async def checkin(self, lid):
         if lid not in self.rooms or lid in self.checking:
             raise Failure("课堂已结束或正在签到")
+        self.cancel_scheduled_join(lid)
         owner = self.owner
         self.checking.add(lid)
         try:
@@ -217,6 +264,11 @@ class Engine:
             self.s.put(self.scoped(lid+"/join-error"),None)
             self.remind("classroom",self.rooms[lid]+" 已签到",once=f"{lid}/checked-in")
             self.launch_listener(lid)
+        except Exception as exc:
+            if owner == self.owner and lid in self.rooms:
+                self.join_errors[lid] = describe(exc)
+                self.s.put(self.scoped(lid+"/join-error"),self.join_errors[lid])
+            raise
         finally:
             self.checking.discard(lid)
 
@@ -224,19 +276,79 @@ class Engine:
         if lid not in self.listeners or self.listeners[lid].done():
             self.listeners[lid] = asyncio.create_task(self.listen(lid))
 
+    def room_activity(self, lid):
+        if lid not in self.activity:
+            saved = self.s.get(self.scoped(lid+"/activity"))
+            self.activity[lid] = saved or {"at":time.time(), "observed":False}
+            self.s.put(self.scoped(lid+"/activity"),self.activity[lid])
+        return self.activity[lid]
+
+    def record_activity(self, lid, event):
+        current = self.room_activity(lid)
+        now = time.time()
+        op = event.get("op")
+        if op in CLASSROOM_ACTIVITY:
+            at = now
+        elif op in {"hello", "fetchtimeline"}:
+            # A reconnect is not classroom activity. Only dated timeline entries
+            # can advance an existing clock; the first snapshot can seed it.
+            stamps = []
+            for entry in event.get("timeline") or []:
+                if not isinstance(entry,dict):
+                    continue
+                try:
+                    stamp = float(entry.get("dt") or 0)
+                    stamp = stamp / 1000 if stamp > 1e11 else stamp
+                    if 1e9 < stamp <= now:
+                        stamps.append(stamp)
+                except (TypeError,ValueError):
+                    pass
+            if stamps:
+                at = max(stamps)
+            elif op == "hello" and not current["observed"]:
+                at = now
+            else:
+                return
+        else:
+            return
+        value = {"at":max(current["at"],at) if current["observed"] else at, "observed":True}
+        self.activity[lid] = value
+        self.s.put(self.scoped(lid+"/activity"),value)
+
+    def room_idle(self, lid):
+        now = time.time()
+        # Let a scheduled check-in or an open timed question finish first.
+        if lid in self.checking or lid in self.join_tasks:
+            return False
+        if any((item.get("deadline") or 0) > now for item in self.open.get(lid,{}).values()):
+            return False
+        return now - self.room_activity(lid)["at"] >= ROOM_IDLE_SECONDS
+
+    async def finish_room(self, lid, reason):
+        name = self.rooms.get(lid,lid)
+        # Persist before yielding: a stale discovery response must not revive it.
+        self.s.put(self.scoped(lid+"/closed"),{"at":time.time(), "reason":reason})
+        await self.drop_room(lid)
+        self.remind("classroom",name+reason,once=f"{lid}/closed")
+
     async def drop_room(self, lid):
-        await cancel([self.listeners.pop(lid, None), self.join_tasks.pop(lid,None), *(t for k,t in list(self.workers.items()) if k[1] == lid)])
+        tasks = [self.listeners.pop(lid,None), self.join_tasks.pop(lid,None),
+                 *(t for k,t in list(self.workers.items()) if k[1] == lid)]
         self.rooms.pop(lid, None)
+        self.activity.pop(lid,None)
         self.classrooms.pop(lid,None)
         self.lookup_after.pop(lid,None)
         self.join_errors.pop(lid,None)
         self.join_retry.pop(lid,None)
+        self.join_after.pop(lid,None)
         self.open.pop(lid, None)
         self.gates.pop(lid, None)
         self.connected.discard(lid)
         self.s.put(self.scoped(lid+"/auto"), None)
         self.s.put(self.scoped(lid+"/join-error"),None)
+        self.s.put(self.scoped(lid+"/join-after"),None)
         self.s.put(self.scoped(lid+"/session"), None, True)
+        await cancel(tasks)
 
     async def discover(self):
         live = await self.rain.rooms()
@@ -244,8 +356,13 @@ class Engine:
         for lid in self.rooms.keys()-live.keys():
             await self.drop_room(lid)
         for lid, info in live.items():
+            if self.s.get(self.scoped(lid+"/closed")):
+                continue
             new = lid not in self.rooms
             self.rooms[lid] = info["name"]
+            if self.room_idle(lid):
+                await self.finish_room(lid," 连续 1 小时未收到课堂活动，已从实时列表自动移除")
+                continue
             cid = info["classroom"] or self.classrooms.get(lid)
             if not cid and time.monotonic() >= self.lookup_after.get(lid,0):
                 self.lookup_after[lid] = time.monotonic()+60
@@ -253,6 +370,8 @@ class Engine:
                     cid = await self.rain.lesson_classroom(lid)
                 except Exception:
                     pass  # A manual, single-session join remains available.
+            if lid not in self.rooms or self.s.get(self.scoped(lid+"/closed")):
+                continue
             self.classrooms[lid] = cid or ""
             if new:
                 issue = self.s.get(self.scoped(lid+"/join-error"))
@@ -301,7 +420,7 @@ class Engine:
                         backoff = 1
                         failures = 0
                     if event.get("op") == "lessonfinished":
-                        await self.drop_room(lid)
+                        await self.finish_room(lid," 已结束，已从实时列表移除")
                         return
                     await self.event(lid, event)
                 raise Failure("连接已关闭")
@@ -311,7 +430,10 @@ class Engine:
                     self.remind("problem",self.rooms.get(lid,lid)+"："+describe(exc),"warning")
             finally:
                 self.connected.discard(lid)
-                self.open[lid] = {}
+                if lid in self.rooms:
+                    self.open[lid] = {}
+            if lid not in self.rooms:
+                return
             if failures >= 3 and isinstance(self.session(lid), dict):
                 self.remind("problem","课堂连接多次失败，可在实时课堂重新确认签到","attention")
                 failures = 0
@@ -351,6 +473,9 @@ class Engine:
             self.s.log(f"课件有 {failed} 页暂未缓存，可在浏览或导出时重试","warning")
 
     async def event(self, lid, event):
+        if lid not in self.rooms:
+            return
+        self.record_activity(lid,event)
         op = event.get("op")
         active = self.open.setdefault(lid,{})
         timeline = [e for e in event.get("timeline",[]) if isinstance(e,dict)]

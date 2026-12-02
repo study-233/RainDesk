@@ -61,21 +61,24 @@ function QuestionImage({job}:{job:Job}){
 }
 
 function Overview({s,go,act}:{s:Snapshot;go:(n:number)=>void;act:Act}){
-  const stats=[{icon:Radio,name:'正在进行的课堂',value:s.rooms.length,unit:'场'},{icon:FileText,name:'已接收题目',value:s.stats.total,unit:'题'},{icon:ShieldCheck,name:'提交回读一致',value:s.stats.verified||0,unit:'题'},{icon:Zap,name:'平均模型耗时',value:s.stats.latency==null?'—':(s.stats.latency/1000).toFixed(1),unit:'秒'}]
-  return <><div className="hero"><div className="hero-copy"><div className="hero-label"><i/> 后台服务在线</div><h2>{s.account?s.health==='登录已过期'?'账号需要重新授权':s.rooms.length?'课堂正在进行':'等待课堂开始':'连接你的雨课堂'}</h2><p>{s.account?'上次启动　'+date(s.started):'用学生账号扫码，开始接收课堂动态和限时题目。'}</p><Button variant="outline" onClick={()=>go(s.account&&s.health!=='登录已过期'?1:4)}>{s.account&&s.health!=='登录已过期'?'查看实时课堂':'前往账号设置'}<ArrowRight size={15}/></Button></div><div className="signal-art" aria-hidden="true"><div/><div/><div/><Radio size={34}/></div></div>
+  const stats=[{icon:Radio,name:'正在监听的课堂',value:s.rooms.length,unit:'场'},{icon:FileText,name:'已接收题目',value:s.stats.total,unit:'题'},{icon:ShieldCheck,name:'提交回读一致',value:s.stats.verified||0,unit:'题'},{icon:Zap,name:'平均模型耗时',value:s.stats.latency==null?'—':(s.stats.latency/1000).toFixed(1),unit:'秒'}]
+  return <><div className="hero"><div className="hero-copy"><div className="hero-label"><i/> 后台服务在线</div><h2>{s.account?s.health==='登录已过期'?'账号需要重新授权':s.health==='等待重连'?'课堂状态待更新':s.rooms.length?'正在监听课堂':'等待课堂开始':'连接你的雨课堂'}</h2><p>{s.account?s.health==='等待重连'?'正在重连雨课堂，当前保留上次获取的场次。':'上次启动　'+date(s.started):'用学生账号扫码，开始接收课堂动态和限时题目。'}</p><Button variant="outline" onClick={()=>go(s.account&&s.health!=='登录已过期'?1:4)}>{s.account&&s.health!=='登录已过期'?'查看实时课堂':'前往账号设置'}<ArrowRight size={15}/></Button></div><div className="signal-art" aria-hidden="true"><div/><div/><div/><Radio size={34}/></div></div>
     <div className="stats">{stats.map(({icon:I,name,value,unit})=><section className="stat" key={name}><header>{name}<I size={16}/></header><strong>{value}<small>{unit}</small></strong></section>)}</div>
     {s.rooms.map(room=><RoomControls key={room.id} room={room} act={act}/>)}
     <div className="columns"><Panel title="最近题目" icon={BookOpen} action={<Button variant="ghost" onClick={()=>go(2)}>全部记录<ChevronRight size={14}/></Button>}>{s.jobs.length?<JobCard job={s.jobs[0]} live={s.rooms.some(r=>r.id===s.jobs[0].lesson)} act={act}/>:<Empty title="还没有收到题目">老师发题后，题干与 AI 答案会出现在这里。</Empty>}</Panel><Panel title="运行日志" icon={Activity}><div className="logs" role="region" aria-label="运行日志" tabIndex={0}>{s.logs.slice(0,15).map(l=><div key={l.id}><i className={l.level}/><section><small>{date(l.at)}</small><p>{l.message}</p></section></div>)}</div></Panel></div></>
 }
 function RoomControls({room:r,act}:{room:Room;act:Act}) {
   const setAuto=(enabled:boolean)=>act(()=>api('/rooms/'+r.id+'/auto','PUT',{confirmed:enabled}), enabled?'本场自动提交已开启':'本场自动提交已暂停')
-  const status=r.joinError?'签到待确认':r.connected?'已连接':r.joining?'正在签到':r.session?'正在连接':'等待签到'
+  const waiting=!!r.checkinAfter&&!r.session&&!r.joining&&!r.joinError
+  const status=r.joinError?'签到待确认':r.connected?'已连接':r.joining?'正在签到':r.session?'正在连接':waiting?'等待延迟签到':'等待签到'
   return <section className="panel room">
     <header><div><small>场次 {r.id}{r.classroom?' · 班级 '+r.classroom:''}</small><h2>{r.name}</h2></div><Pill active={r.connected}>{status}</Pill></header>
     <div className="automation-status"><Pill active={r.auto}>{r.auto?'自动提交':'答案核对'}</Pill>{r.remembered&&<small>已记住此测试课程</small>}</div>
     {r.joinError&&<small>上次签到未获确认 · {r.joinError}</small>}
+    {waiting&&<small>预计签到时间 {new Date(r.checkinAfter!*1000).toLocaleTimeString('zh-CN',{hour12:false})}</small>}
+    <small>{r.lastActivity?'最近课堂活动 '+date(r.lastActivity)+' · ':''}连续 1 小时无课堂活动后自动移除，答题记录和课件保留。有未结束的限时题目时暂缓移除。</small>
     <div className="actions">
-      {!r.connected&&!r.joining&&<Confirm label={r.session||r.joinError?'重新确认签到':'签到并连接'} title={'本场签到 · '+r.name} action={()=>act(()=>api('/rooms/'+r.id+'/join','POST',{confirmed:true}),'已请求连接')}>将以当前学生身份向本场课堂提交签到。</Confirm>}
+      {!r.connected&&!r.joining&&<Confirm label={r.session||r.joinError?'重新确认签到':waiting?'立即签到并连接':'签到并连接'} title={'本场签到 · '+r.name} action={()=>act(()=>api('/rooms/'+r.id+'/join','POST',{confirmed:true}),'已请求连接')}>将以当前学生身份向本场课堂提交签到。</Confirm>}
       {r.classroom&&!r.remembered&&<GrantCourse id={r.classroom} name={r.name} act={act}/>}
       {r.auto?<Button variant="outline" onClick={()=>setAuto(false)}>暂停本场自动提交</Button>
         :<Confirm label={r.remembered?'恢复本场自动提交':'仅授权本场自动提交'} title={'本场自动提交 · '+r.name} action={()=>setAuto(true)}>我确认此场次是自建或获授权的测试课堂，可提交 AI 答案。</Confirm>}
@@ -120,7 +123,9 @@ function AutomationSettings({s,act}:{s:Snapshot;act:Act}){
   }
   const {mode,courses:grants,reminders}=s.automation
   const [delay,setDelay]=useState(String(s.automation.submitDelay??0))
+  const [checkinDelay,setCheckinDelay]=useState(String(s.automation.checkinDelay??0))
   useEffect(()=>setDelay(String(s.automation.submitDelay??0)),[s.automation.submitDelay])
+  useEffect(()=>setCheckinDelay(String(s.automation.checkinDelay??0)),[s.automation.checkinDelay])
   return <Panel title="课堂自动化与提醒" icon={ShieldCheck}><div className="form">
     <form className="automation-list" onSubmit={ev=>{ev.preventDefault();act(()=>api('/automation/submit-delay','PUT',{seconds:Number(delay)}),'提交延迟已保存')}}>
       <label>自动提交延迟（秒）<input required type="number" min="0" max="3600" step="1" value={delay} onChange={ev=>setDelay(ev.target.value)}/></label>
@@ -130,6 +135,11 @@ function AutomationSettings({s,act}:{s:Snapshot;act:Act}){
     <label>普通签到范围<select value={mode} onChange={ev=>act(()=>api('/automation/checkin','PUT',{mode:ev.target.value}),'签到范围已保存')}>
       <option value="authorized">仅已授权测试课程自动签到</option><option value="manual">手动签到</option><option value="all">所有已加入课程自动签到</option>
     </select></label>
+    <form className="automation-list" onSubmit={ev=>{ev.preventDefault();act(()=>api('/automation/checkin-delay','PUT',{seconds:Number(checkinDelay)}),'签到延迟已保存')}}>
+      <label>自动签到延迟（秒）<input required type="number" min="0" max="3600" step="1" value={checkinDelay} onChange={ev=>setCheckinDelay(ev.target.value)}/></label>
+      <small>从后台发现课堂符合自动签到条件时开始计时，0 秒表示立即签到。修改后对新安排的签到生效；手动签到立即执行。签到完成后才会接收课堂题目。</small>
+      <div><Button variant="outline" type="submit">保存签到延迟</Button></div>
+    </form>
     <small>后台按班级 ID 记住测试课程。其他班级默认生成答案供核对。</small>
     <div className="automation-list"><b>已授权测试课程</b>{Object.entries(grants).length?Object.entries(grants).map(([id,name])=>
       <div className="permission-row" key={id}><span>{name} <small>班级 {id}</small></span><Confirm label="撤销授权" title={'撤销授权 · '+name} action={()=>act(()=>api('/automation/courses/'+id,'PUT',{confirmed:false}),'已撤销课程授权')}>当前及以后场次将停止使用此授权自动提交。</Confirm></div>):<small>尚未授权测试课程</small>}</div>

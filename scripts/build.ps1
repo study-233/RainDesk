@@ -1,6 +1,10 @@
 param([switch]$BackendOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
+$package = Get-Content -LiteralPath package.json -Raw -Encoding UTF8 | ConvertFrom-Json
+$tauri = Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw -Encoding UTF8 | ConvertFrom-Json
+$version = $package.version
+if ($version -ne $tauri.version) { throw 'package.json and tauri.conf.json versions must match.' }
 $python = Join-Path (Get-Location) '.venv/Scripts/python.exe'
 if (!(Test-Path $python)) { throw 'Create .venv and install backend/requirements.txt first.' }
 $icon = (Resolve-Path src-tauri/icons/icon.ico).Path
@@ -11,4 +15,16 @@ if ($BackendOnly) { exit 0 }
 & npm.cmd run tauri -- build
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 New-Item -Force -ItemType Directory release | Out-Null
-Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe release/
+$installer = "RainDesk_${version}_x64-setup.exe"
+$destination = Join-Path 'release' $installer
+Copy-Item -LiteralPath (Join-Path 'src-tauri/target/release/bundle/nsis' $installer) -Destination $destination -Force
+$hasher = [System.Security.Cryptography.SHA256]::Create()
+$stream = [System.IO.File]::OpenRead((Join-Path (Get-Location) $destination))
+try {
+    $hash = [System.BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+} finally {
+    $stream.Dispose()
+    $hasher.Dispose()
+}
+Set-Content -LiteralPath "$destination.sha256" -Value "$hash  $installer" -Encoding ASCII
+Write-Output "Release ready: $destination"

@@ -34,7 +34,7 @@ class ReminderSetting(BaseModel):
     enabled: bool
 
 
-class SubmissionDelay(BaseModel):
+class AutomationDelay(BaseModel):
     seconds: int = Field(strict=True, ge=0, le=3600)
 
 
@@ -101,7 +101,9 @@ def make_app(store):
         grants = e.grants()
         rooms = [dict(id=k,name=v,connected=k in e.connected,session=bool(e.session(k)),auto=e.policy(k),
                       classroom=e.classrooms.get(k,""), remembered=e.classrooms.get(k) in grants,
-                      joining=k in e.checking or k in e.join_tasks,joinError=e.join_errors.get(k,"")) for k,v in e.rooms.items()]
+                      joining=k in e.checking,checkinAfter=e.join_after.get(k),
+                      lastActivity=e.room_activity(k)["at"],
+                      joinError=e.join_errors.get(k,"")) for k,v in e.rooms.items()]
         account = {k:e.account[k] for k in ("name","domain")} if e.account else None
         revision = (e.owner,store.db.total_changes)
         if revision != cached_revision:
@@ -114,7 +116,7 @@ def make_app(store):
             cached_revision = revision
         return dict(**cached_records,started=e.started,health=e.health,account=account,rooms=rooms,
                     automation={"mode":e.checkin_mode(),"courses":grants,"reminders":e.reminders(),
-                                "submitDelay":e.submit_delay()},
+                                "submitDelay":e.submit_delay(),"checkinDelay":e.checkin_delay()},
                     qr=e.qr,loginError=e.login_error,
                     loggingIn=bool(e.login_task and not e.login_task.done()))
 
@@ -212,7 +214,15 @@ def make_app(store):
     async def checkin_mode(body:CheckinMode):
         e.require_account()
         store.put(e.scoped("checkin-mode"),body.mode)
+        for lid in e.rooms:
+            e.schedule_join(lid)
         e.wake.set()
+        return {"ok":True}
+
+    @app.put("/automation/checkin-delay")
+    async def checkin_delay(body:AutomationDelay):
+        e.require_account()
+        store.put(e.scoped("checkin-delay"),body.seconds)
         return {"ok":True}
 
     @app.put("/automation/reminders/{category}")
@@ -222,7 +232,7 @@ def make_app(store):
         return {"ok":True}
 
     @app.put("/automation/submit-delay")
-    async def submit_delay(body:SubmissionDelay):
+    async def submit_delay(body:AutomationDelay):
         e.require_account()
         store.put(e.scoped("submit-delay"),body.seconds)
         return {"ok":True}

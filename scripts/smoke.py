@@ -34,6 +34,9 @@ async def run(exe,online):
                     http.headers["Authorization"]="Bearer "+(root/"control.token").read_text()
                     state=(await http.get("/state")).raise_for_status().json()
                     assert state["account"] is None and not state["rooms"]
+                    assert state["automation"]["checkinDelay"] == 0
+                    assert (await http.put("/automation/checkin-delay",json={"seconds":10})).status_code==409
+                    assert (await http.put("/automation/checkin-delay",json={"seconds":-1})).status_code==422
                     assert (await http.get("/state",headers={"Origin":"https://example.org"})).status_code==403
                     async with connect(f"ws://127.0.0.1:{port}/events",proxy=None) as ws:
                         await ws.send((root/"control.token").read_text())
@@ -59,7 +62,7 @@ async def run(exe,online):
             finally:
                 proc.terminate()
                 proc.wait(timeout=10)
-        print("Packaged HTTP auth, origin checks, WebSocket, consent guard, DPAPI persistence and restart: OK")
+        print("Packaged HTTP auth, origin checks, WebSocket, check-in delay API, consent guard, DPAPI persistence and restart: OK")
 
 
 if __name__=="__main__":
